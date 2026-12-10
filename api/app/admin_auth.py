@@ -48,10 +48,14 @@ def create_admin_session(response: Response, request: Request, db: Session, user
 
     secure = _cookie_secure(request)
     response.set_cookie(SESSION_COOKIE, raw_session, max_age=SESSION_TTL_HOURS * 3600, httponly=True, secure=secure, samesite="none" if secure else "lax", path="/")
+    # Retain the readable cookie for same-site clients. Cross-site clients must
+    # use the session-bound token exposed on authenticated API responses because
+    # browsers do not expose cookies belonging to a different host to JavaScript.
     response.set_cookie(CSRF_COOKIE, raw_csrf, max_age=SESSION_TTL_HOURS * 3600, httponly=False, secure=secure, samesite="none" if secure else "lax", path="/")
 
 
 def require_admin_session(
+    response: Response,
     session_cookie: str | None = Cookie(default=None, alias=SESSION_COOKIE),
     db: Session = Depends(get_db),
 ) -> AdminSession:
@@ -60,15 +64,17 @@ def require_admin_session(
     session = db.scalar(select(AdminSession).where(AdminSession.token_hash == _hash_token(session_cookie), AdminSession.expires_at > utcnow()))
     if session is None:
         raise HTTPException(401, "Admin session expired or invalid.")
+    # The frontend reads this response header and sends it with every
+    # state-changing request. The token is bound to this authenticated session.
+    response.headers["X-CSRF-Token"] = session.csrf_token
     return session
 
 
 def require_admin_write(
     csrf_header: str | None = Header(default=None, alias="X-CSRF-Token"),
-    csrf_cookie: str | None = Cookie(default=None, alias=CSRF_COOKIE),
     session: AdminSession = Depends(require_admin_session),
 ) -> AdminSession:
-    if not csrf_header or not csrf_cookie or not hmac.compare_digest(csrf_header, csrf_cookie) or not hmac.compare_digest(csrf_header, session.csrf_token):
+    if not csrf_header or not hmac.compare_digest(csrf_header, session.csrf_token):
         raise HTTPException(403, "CSRF validation failed.")
     return session
 
